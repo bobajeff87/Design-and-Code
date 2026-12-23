@@ -14,14 +14,15 @@ function createDryBroker({ file = 'dry-positions.json', now = Date.now } = {}) {
   const save = () => fs.writeFileSync(file, JSON.stringify(s));
   const today = () => new Date(now()).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
   const roll = () => { if (s.day !== today()) { s.day = today(); s.realized = 0; } };
-  const price = {};
+  const price = {}, api = {};
   const value = (p, sym) => p.shares * (price[sym] || p.cost / p.shares);
   const reply = (body, status = 200) => ({ ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body) });
 
   async function fetchFn(url, o) {
     const path = new URL(url).pathname, sym = path.split('/')[3];
     roll();
-    if (path === '/v2/clock') return reply({ is_open: marketOpen(now()) });
+    if (path === '/v2/clock') return reply({ is_open: api.anytime || marketOpen(now()) });
+    if (path === '/v2/positions') return reply(Object.entries(s.pos).map(([k, p]) => ({ symbol: k, market_value: value(p, k) })));
     if (path === '/v2/account') {
       const open = Object.entries(s.pos).reduce((n, [k, p]) => n + value(p, k) - p.cost, 0);
       return reply({ equity: s.realized + open, last_equity: 0 });
@@ -29,7 +30,9 @@ function createDryBroker({ file = 'dry-positions.json', now = Date.now } = {}) {
     if (path.startsWith('/v2/positions/')) {
       const p = s.pos[sym];
       if (!p) return reply(null, 404);
-      if (o.method === 'DELETE') { s.realized += value(p, sym) - p.cost; delete s.pos[sym]; save(); return reply({}); }
+      if (o.method === 'DELETE') { const sold = value(p, sym);
+        s.history = [{ at: new Date(now()).toISOString(), symbol: sym, shares: p.shares, buy: p.cost / p.shares, sell: sold / p.shares, profit: sold - p.cost }, ...(s.history || [])].slice(0, 500);
+        s.realized += sold - p.cost; delete s.pos[sym]; save(); return reply({}); }
       return reply({ market_value: value(p, sym) });
     }
     if (o.method === 'POST') {
@@ -41,6 +44,7 @@ function createDryBroker({ file = 'dry-positions.json', now = Date.now } = {}) {
     return reply([]);
   }
   const setPrice = (sym, n) => { if (Number(n) > 0) price[String(sym).toUpperCase()] = Number(n); };
-  return { fetchFn, setPrice, positions: s.pos };
+  Object.assign(api, { history: () => s.history || [], fetchFn, setPrice, positions: s.pos, anytime: false });
+  return api;
 }
 module.exports = { createDryBroker, marketOpen };

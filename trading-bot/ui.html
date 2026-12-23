@@ -1,0 +1,53 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Trading bot</title>
+<style>
+:root{color-scheme:light dark;--bg:#546fa7;--card:#606669;--fg:#f3f7fc;--line:#d8dce2}
+@media(prefers-color-scheme:dark){:root{--bg:#14171b;--card:#1e2329;--fg:#e8eaed;--line:#353c45}}
+body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:44rem;margin:auto;padding:1rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1rem;margin-bottom:1rem;overflow-x:auto}
+h2{font-size:1rem;margin:0 0 .6rem}input,button{font:inherit;padding:.4rem .7rem}input[type=text],input[type=number]{width:8rem}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.3rem;border-bottom:1px solid var(--line)}
+label{display:inline-block;margin:0 .8rem .6rem 0}#log{font-size:.9rem;max-height:16rem;overflow:auto}
+</style>
+<section><h2 id="status">Loading</h2><p>Profit/loss: <b id="pnl"></b></p><button id="stop">STOP</button> <button id="resume">Resume</button></section>
+<section><h2>Open positions</h2><table id="pos"></table></section>
+<section id="testbox"><h2>Test signal (dry run only)</h2>
+<label>Symbol <input id="sym" type="text" value="AAPL"></label><label>Price <input id="price" type="number" value="200"></label>
+<button id="buy">Buy</button> <button id="sell">Sell</button></section>
+<section id="dcabox"><h2>DCA (dry run only)</h2><table id="cycles"></table>
+<p><label>Symbol <input id="dsym" type="text" value="AAPL"></label><label>Price <input id="dprice" type="number" value="200"></label><button id="tick">Send price</button></p>
+<label>DCA stocks <input id="dca" type="text"></label><label>Drop % <input id="drop" type="number"></label><label>Max buys <input id="max" type="number"></label>
+<label>Profit % <input id="tp" type="number"></label><label>Stop-loss % <input id="sl" type="number"></label><br><small>Press Save under Settings after changes.</small></section>
+<section><h2>Settings</h2>
+<label>Stocks <input id="symbols" type="text"></label><label>$ per buy <input id="order" type="number"></label>
+<label>Max $ per stock <input id="cap" type="number"></label><label>Daily loss limit $ <input id="loss" type="number"></label>
+<label id="hoursbox"><input id="anytime" type="checkbox"> Ignore market hours (dry run)</label><br><button id="save">Save</button></section>
+<section><h2>Trade history</h2><p id="totals"></p><table id="hist"></table></section>
+<section><h2>Activity</h2><div id="log"></div></section>
+<script>
+const $=id=>document.getElementById(id), money=n=>(n<0?'-$':'$')+Math.abs(n).toFixed(2);
+let filled=false;
+function row(tag,cells){const tr=document.createElement('tr');for(const c of cells){const e=document.createElement(tag);e.textContent=c;tr.append(e)}return tr}
+async function load(){
+  let d;try{d=await (await fetch('/status')).json()}catch{$('status').textContent='Bot is not running';return}
+  $('status').textContent=(d.halted?'STOPPED':'Running')+(d.dry?' (DRY RUN, nothing is sent)':' (Alpaca paper)');
+  $('pnl').textContent=d.pnl===null?'unavailable':money(d.pnl);
+  $('pos').replaceChildren(row('th',['Stock','Value']),...(d.positions.length?d.positions.map(p=>row('td',[p.symbol,money(+p.market_value)])):[row('td',['None',''])]));
+  $('log').replaceChildren(...d.log.map(x=>{const e=document.createElement('div');e.textContent=new Date(x.at).toLocaleTimeString()+'  '+x.msg;return e}));
+  const s2=d.settings;$('cycles').replaceChildren(row('th',['Stock','Buys','Average','Next buy at','Sell for profit','Stop-loss']),...Object.entries(d.cycles).map(([k,c])=>{if(c.paused)return row('td',[k,'paused']);const a=c.cost/c.shares;return row('td',[k,c.buys,money(a),c.buys<s2.max?money(c.last*(1-s2.drop/100)):'max reached',money(a*(1+s2.tp/100)),money(a*(1-s2.sl/100))])}));
+  $('dcabox').hidden=!d.dry;
+  const h=d.history;$('totals').textContent=h.length?`${h.length} closed, ${h.filter(t=>t.profit>0).length} profitable, total ${money(h.reduce((n,t)=>n+t.profit,0))}`:'No closed trades yet';
+  $('hist').replaceChildren(row('th',['Sold','Stock','Shares','Avg buy','Sell','Profit/loss']),...h.map(t=>row('td',[new Date(t.at).toLocaleString(),t.symbol,t.shares.toFixed(4),money(t.buy),money(t.sell),money(t.profit)])));
+  $('testbox').hidden=$('hoursbox').hidden=!d.dry;
+  if(!filled){const s=d.settings;$('symbols').value=s.symbols.join(', ');for(const k of ['order','cap','loss'])$(k).value=s[k];for(const k of ['drop','max','tp','sl'])$(k).value=s[k];$('dca').value=s.dca.join(', ');$('anytime').checked=s.anytime;filled=true}
+}
+async function send(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'x-bot':'1'},body:JSON.stringify(body||{})});
+  if(!r.ok)alert(await r.text()||'That did not work');else if(path==='/settings'){filled=false;alert('Saved')}
+  load();
+}
+$('stop').onclick=()=>send('/stop');$('resume').onclick=()=>send('/resume');
+for(const a of ['buy','sell'])$(a).onclick=()=>send('/test',{action:a,symbol:$('sym').value.trim(),price:+$('price').value});
+$('tick').onclick=()=>send('/price',{symbol:$('dsym').value.trim(),price:+$('dprice').value});
+$('save').onclick=()=>send('/settings',{symbols:$('symbols').value,order:+$('order').value,cap:+$('cap').value,loss:+$('loss').value,anytime:$('anytime').checked,dca:$('dca').value,drop:+$('drop').value,max:+$('max').value,tp:+$('tp').value,sl:+$('sl').value});
+load();setInterval(load,3000);
+</script>

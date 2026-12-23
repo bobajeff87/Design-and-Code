@@ -8,6 +8,7 @@ const BASE = 'https://paper-api.alpaca.markets'; // paper only, on purpose
 
 function config(env) {
   const c = {
+    dca: [], drop: 3, max: 4, tp: 5, sl: 10,
     dry: env.DRY_RUN !== 'false', // dry run unless switched off
     key: env.ALPACA_KEY, secret: env.ALPACA_SECRET, pass: env.PASSPHRASE,
     symbols: (env.SYMBOLS || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
@@ -42,13 +43,14 @@ function createBot(c, { fetchFn, file = c.dry ? 'dry-state.json' : 'state.json',
     for (const o of open.filter(filter)) await api('/v2/orders/' + o.id, 'DELETE');
   }
 
-  async function trade({ id, symbol, action, time, price }) {
+  async function trade({ id, symbol, action, time, price }, fromDca) {
     if (dry) dry.setPrice(symbol, price);
     symbol = String(symbol || '').toUpperCase();
     action = String(action || '').toLowerCase();
     if (!id || !['buy', 'sell'].includes(action)) return note('Rejected: bad alert');
     if (state.halted) return note(`Blocked ${action} ${symbol}: bot is stopped`);
     if (!c.symbols.includes(symbol)) return note(`Rejected: ${symbol} is not in SYMBOLS`);
+    if (!fromDca && action === 'buy' && (c.dca || []).includes(symbol)) return note(`Ignored buy signal: ${symbol} is run by DCA`);
     if (state.seen.includes(id)) return note(`Ignored repeat ${id}`);
     if (!(Math.abs(now() - Date.parse(time)) < 60000)) return note(`Rejected: stale or missing time (${symbol})`);
     state.seen = [...state.seen, id].slice(-500); save();
@@ -59,6 +61,7 @@ function createBot(c, { fetchFn, file = c.dry ? 'dry-state.json' : 'state.json',
       await cancelOpen(o => o.symbol === symbol);
       if (!position) return note(`Nothing to sell: ${symbol}`);
       await api('/v2/positions/' + symbol, 'DELETE');
+      delete (state.dca || {})[symbol];
       return note(`SELL all ${symbol} sent`);
     }
 
@@ -81,12 +84,55 @@ function createBot(c, { fetchFn, file = c.dry ? 'dry-state.json' : 'state.json',
   let queue = Promise.resolve();
   const handle = (alert) => (queue = queue.then(() => trade(alert)).catch(e => note('Error: ' + e.message)));
 
+  // DCA: called with each new price. Dry run only for now.
+  async function step(symbol, price, quiet) {
+    if (!c.dry || !(c.dca || []).includes(symbol)) return note(`${symbol} is not a DCA stock`);
+    if (!(price > 0)) return note('Rejected: bad price');
+    dry.setPrice(symbol, price);
+    state.dca = state.dca || {};
+    const d = state.dca[symbol];
+    if (state.halted) return note(`No action on ${symbol}: bot is stopped`);
+    if (d && d.paused) return note(`${symbol} is paused after a stop-loss. Press Resume to restart`);
+    const send = (action) => trade({ id: 'dca-' + crypto.randomUUID(), symbol, action, price, time: new Date(now()).toISOString() }, true);
+    const avg = d && d.cost / d.shares;
+    if (d && (price >= avg * (1 + c.tp / 100) || price <= avg * (1 - c.sl / 100))) {
+      const lost = price < avg;
+      const msg = await send('sell');
+      if (msg.includes('SELL all')) {
+        if (lost) state.dca[symbol] = { paused: true };
+        note(`${symbol}: ${lost ? 'stop-loss hit, paused' : 'profit target hit'}`);
+      }
+      return;
+    }
+    if (d && (d.buys >= c.max || price > d.last * (1 - c.drop / 100))) return quiet || note(`${symbol} at ${price}: holding`);
+    if (!d && await api('/v2/positions/' + symbol)) return note(`${symbol}: sell the existing position before DCA starts`);
+    if ((await send('buy')).includes('BUY $')) {
+      const n = d || { buys: 0, cost: 0, shares: 0 };
+      state.dca[symbol] = { buys: n.buys + 1, cost: n.cost + c.order, shares: n.shares + c.order / price, last: price };
+      save();
+    }
+  }
+  const tick = (symbol, price, quiet) => (queue = queue.then(() => step(symbol, price, quiet)).catch(e => note('Error: ' + e.message)));
+
   async function stop() {
     state.halted = true; note('STOPPED');
     await cancelOpen(o => o.side === 'buy');
   }
-  const resume = () => { state.halted = false; note('Resumed'); };
-  return { handle, stop, resume, state, dry: c.dry };
+  const resume = () => {
+    state.halted = false;
+    for (const [k, d] of Object.entries(state.dca || {})) if (d.paused) delete state.dca[k];
+    note('Resumed');
+  };
+  const apply = () => { if (dry) dry.anytime = !!c.anytime; };
+  apply();
+  async function summary() {
+    try {
+      const [positions, a] = await Promise.all([api('/v2/positions'), api('/v2/account')]);
+      return { positions, pnl: Number(a.equity) - Number(a.last_equity) };
+    } catch { return { positions: [], pnl: null }; }
+  }
+  const history = () => (dry ? dry.history() : []);
+  return { history, handle, tick, stop, resume, state, apply, summary, dry: c.dry };
 }
 
 const same = (a, b) => {
@@ -112,30 +158,64 @@ function webhookServer(c, bot) {
 }
 
 // Private side: your computer only.
-function adminServer(bot, port) {
-  const page = `<!doctype html><meta charset="utf-8"><title>Paper bot</title>
-<body style="font-family:sans-serif;max-width:40rem;margin:2rem auto">
-<h2 id="s">Loading</h2><button onclick="send('stop')">STOP</button> <button onclick="send('resume')">Resume</button><pre id="l"></pre>
-<script>
-async function load(){const d=await (await fetch('/status')).json();s.textContent=d.halted?'Stopped':d.dry?'Running (DRY RUN, nothing is sent)':'Running (Alpaca paper)';l.textContent=d.log.map(x=>x.at+'  '+x.msg).join('\\n')}
-async function send(a){const r=await fetch('/'+a,{method:'POST',headers:{'x-bot':'1'}});if(!r.ok)alert('Failed: check open orders in Alpaca');load()}
-load();setInterval(load,3000)
-</script>`;
+function applySettings(c, x) {
+  const symbols = String(x.symbols || '').split(',').map(v => v.trim().toUpperCase()).filter(Boolean);
+  if (!symbols.length || ![x.order, x.cap, x.loss].every(n => Number(n) > 0)) throw new Error('Enter stocks and positive dollar amounts');
+  const dca = String(x.dca || '').split(',').map(v => v.trim().toUpperCase()).filter(Boolean);
+  if (dca.some(v => !symbols.includes(v))) throw new Error('DCA stocks must also be in Stocks');
+  for (const k of ['drop', 'max', 'tp', 'sl']) if (x[k] !== undefined) {
+    if (!(Number(x[k]) > 0)) throw new Error('DCA numbers must be positive');
+    c[k] = Number(x[k]);
+  }
+  Object.assign(c, { dca, symbols, order: Number(x.order), cap: Number(x.cap), loss: Number(x.loss), anytime: !!x.anytime });
+}
+
+function adminServer(c, bot, port, settingsFile = 'settings.json') {
   return http.createServer(async (req, res) => {
-    if (![`localhost:${port}`, `127.0.0.1:${port}`].includes(req.headers.host)) return res.writeHead(403).end();
-    if (req.method === 'GET' && req.url === '/') return res.writeHead(200, { 'Content-Type': 'text/html' }).end(page);
-    if (req.method === 'GET' && req.url === '/status') return res.end(JSON.stringify({ dry: bot.dry, halted: bot.state.halted, log: bot.state.log }));
-    if (req.method === 'POST' && req.headers['x-bot'] === '1' && ['/stop', '/resume'].includes(req.url)) {
-      try { await bot[req.url.slice(1)](); return res.end(); } catch { return res.writeHead(502).end(); }
-    }
-    res.writeHead(404).end();
+    const reply = (code, body = '', type = 'text/plain') => res.writeHead(code, { 'Content-Type': type + '; charset=utf-8' }).end(body);
+    if (![`localhost:${port}`, `127.0.0.1:${port}`].includes(req.headers.host)) return reply(403);
+    try {
+      if (req.method === 'GET' && req.url === '/') return reply(200, fs.readFileSync(__dirname + '/ui.html'), 'text/html');
+      if (req.method === 'GET' && req.url === '/status') {
+        const { symbols, order, cap, loss, anytime } = c;
+        return reply(200, JSON.stringify({ history: bot.history(), dry: bot.dry, halted: bot.state.halted, log: bot.state.log, ...(await bot.summary()),
+          cycles: bot.state.dca || {},
+          settings: { symbols, order, cap, loss, anytime: !!anytime, dca: c.dca || [], drop: c.drop, max: c.max, tp: c.tp, sl: c.sl } }), 'application/json');
+      }
+      if (req.method !== 'POST' || req.headers['x-bot'] !== '1') return reply(404);
+      let body = '';
+      for await (const d of req) { body += d; if (body.length > 4096) return reply(413); }
+      const x = JSON.parse(body || '{}');
+      if (req.url === '/stop') await bot.stop();
+      else if (req.url === '/resume') bot.resume();
+      else if (req.url === '/test') {
+        if (!bot.dry) return reply(400, 'Test signals work only in dry run');
+        await bot.handle({ ...x, id: 'test-' + crypto.randomUUID(), time: new Date().toISOString() });
+      } else if (req.url === '/price') {
+        if (!bot.dry) return reply(400, 'Send price works only in dry run');
+        await bot.tick(String(x.symbol || '').toUpperCase(), Number(x.price));
+      } else if (req.url === '/settings') {
+        const next = { ...c };
+        applySettings(next, x);
+        const held = (await bot.summary()).positions.find(p => !next.symbols.includes(p.symbol));
+        if (held && c.symbols.includes(held.symbol)) return reply(400, `Sell ${held.symbol} before removing it`);
+        const moved = Object.keys(bot.state.dca || {}).find(k => bot.state.dca[k].buys && (c.dca || []).includes(k) !== next.dca.includes(k));
+        if (moved) return reply(400, `Sell ${moved} before changing its DCA setting`);
+        applySettings(c, x); bot.apply();
+        fs.writeFileSync(settingsFile, JSON.stringify(x));
+      } else return reply(404);
+      reply(200);
+    } catch (e) { reply(400, e.message); }
   });
 }
 
-module.exports = { config, createBot, webhookServer };
+module.exports = { config, createBot, webhookServer, adminServer };
 
 if (require.main === module) {
-  const c = config(process.env), bot = createBot(c);
+  const c = config(process.env);
+  if (fs.existsSync('settings.json')) applySettings(c, JSON.parse(fs.readFileSync('settings.json', 'utf8')));
+  const bot = createBot(c);
+  require('./prices').startPrices(c, bot);
   webhookServer(c, bot).listen(3000, '127.0.0.1');
-  adminServer(bot, 3001).listen(3001, '127.0.0.1', () => console.log('Dashboard: http://localhost:3001'));
+  adminServer(c, bot, 3001).listen(3001, '127.0.0.1', () => console.log('Dashboard: http://localhost:3001'));
 }

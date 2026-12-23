@@ -54,4 +54,47 @@ test('dry run tracks a buy and sell without a broker', async () => {
   assert.equal(dry.positions.AAPL.shares, 0.5);
   await bot.handle(alert({ id: 'a2', action: 'sell', time, price: 210 }));
   assert.equal(dry.positions.AAPL, undefined);
+  assert.equal(dry.history()[0].profit, 5);
+});
+
+test('dashboard: test buy shows a position', async () => {
+  const { adminServer } = require('./bot');
+  const tmp = () => require('node:os').tmpdir() + '/u' + Math.random() + '.json';
+  const cfg = { ...c, dry: true, anytime: true };
+  const { createDryBroker } = require('./dryrun');
+  const bot = createBot(cfg, { file: tmp(), dry: createDryBroker({ file: tmp() }) });
+  const server = adminServer(cfg, bot, 3999, tmp()).listen(3999);
+  const post = (p, b) => fetch('http://localhost:3999' + p, { method: 'POST', headers: { 'x-bot': '1' }, body: JSON.stringify(b) });
+  assert.equal((await post('/test', { symbol: 'AAPL', action: 'buy', price: 200 })).status, 200);
+  const status = await (await fetch('http://localhost:3999/status')).json();
+  assert.equal(status.positions[0].market_value, 100);
+  assert.equal((await post('/settings', { symbols: 'MSFT', order: 1, cap: 1, loss: 1 })).status, 400);
+  server.close();
+});
+
+test('DCA buys on drops, takes profit, pauses after stop-loss', async () => {
+  const { createDryBroker } = require('./dryrun');
+  const tmp = () => require('node:os').tmpdir() + '/c' + Math.random() + '.json';
+  const dry = createDryBroker({ file: tmp() });
+  const cfg = { ...c, dry: true, anytime: true, cap: 500, loss: 1000, dca: ['AAPL'], drop: 3, max: 4, tp: 5, sl: 10 };
+  const bot = createBot(cfg, { file: tmp(), dry });
+  await bot.tick('AAPL', 200); await bot.tick('AAPL', 199); await bot.tick('AAPL', 193);
+  assert.equal(bot.state.dca.AAPL.buys, 2);
+  await bot.tick('AAPL', 210);
+  assert.equal(dry.positions.AAPL, undefined);
+  await bot.tick('AAPL', 200); await bot.tick('AAPL', 170);
+  assert.equal(bot.state.dca.AAPL.paused, true);
+  await bot.tick('AAPL', 170);
+  assert.equal(dry.positions.AAPL, undefined);
+});
+
+test('automatic prices feed DCA, old prices are skipped', async () => {
+  const { pollOnce } = require('./prices');
+  const now = () => Date.parse('2026-12-23T15:00:00Z');
+  const ticks = [];
+  const bot = { state: {}, tick: async (s, p) => ticks.push([s, p]) };
+  const fetchFn = async () => ({ ok: true, json: async () => ({ trades: {
+    AAPL: { p: 200, t: new Date(now()).toISOString() }, MSFT: { p: 1, t: '2026-12-22T15:00:00Z' } } }) });
+  await pollOnce({ ...c, dca: ['AAPL', 'MSFT'] }, bot, { fetchFn, now });
+  assert.deepEqual(ticks, [['AAPL', 200]]);
 });
